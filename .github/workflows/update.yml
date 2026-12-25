@@ -1,1 +1,104 @@
+name: Auto Update dc.json
 
+on:
+  schedule:
+    - cron: '0 */12 * * *'   # 每 12 小时更新一次（北京时间 08:00 / 20:00）
+  workflow_dispatch:         # 支持手动触发
+
+permissions:
+  contents: write            # 必须，否则 push 会 403
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Pull latest
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase origin main || true
+
+      - name: Fetch upstream
+        run: |
+          set -e
+          curl -sS -L --max-time 40 \
+            -A "okhttp/3.12.11" \
+            -o /tmp/dc.new.json \
+            "https://www.iyouhun.com/tv/dc"
+          echo "下载大小: $(wc -c < /tmp/dc.new.json) 字节"
+          echo "前 200 字节:"
+          head -c 200 /tmp/dc.new.json
+          echo
+
+      - name: Validate JSON
+        run: |
+          python3 - <<'PY'
+          import json, sys
+
+          p = "/tmp/dc.new.json"
+          raw = open(p, "rb").read()
+          if not raw.strip():
+              print("文件为空")
+              sys.exit(1)
+
+          text = raw.decode("utf-8", errors="replace").strip()
+          if text.startswith("<"):
+              print("返回的是 HTML，不是 JSON（UA 或地址失效）")
+              sys.exit(1)
+
+          try:
+              data = json.loads(text)
+          except Exception as e:
+              print("JSON 解析失败:", e)
+              sys.exit(1)
+
+          if not isinstance(data, dict):
+              print("JSON 根不是对象")
+              sys.exit(1)
+
+          if "error" in data:
+              print("上游返回 error:", data.get("error"))
+              sys.exit(1)
+
+          keys = set(data.keys())
+          if not ({"sites", "storeHouse", "urls"} & keys):
+              print("不像 TVBox 配置，顶层字段:", sorted(keys))
+              sys.exit(1)
+
+          if "sites" in data:
+              print("类型: 单仓配置（含 sites）")
+          elif "storeHouse" in data:
+              print("类型: 多仓索引（含 storeHouse）")
+          elif "urls" in data:
+              print("类型: 多仓索引（含 urls）")
+
+          print("sites 数量:", len(data.get("sites", [])))
+          print("lives 数量:", len(data.get("lives", [])))
+          PY
+
+      - name: Compare and update
+        run: |
+          set -e
+          if [ -f dc.json ] && cmp -s dc.json /tmp/dc.new.json; then
+            echo "内容无变化，跳过"
+            exit 0
+          fi
+          cp /tmp/dc.new.json dc.json
+          echo "已替换 dc.json"
+
+      - name: Commit and push
+        run: |
+          set -e
+          if git diff --quiet -- dc.json; then
+            echo "git 无差异，跳过提交"
+            exit 0
+          fi
+          git add dc.json
+          git commit -m "Auto update dc.json [skip ci]"
+          git push origin main || (git pull --rebase origin main && git push origin main)
